@@ -80,7 +80,7 @@ class InferenceService:
         feature_names = preprocessor.get_feature_names_out().tolist()
         X_for_shap = X if isinstance(X, np.ndarray) else X.toarray()
         explainer = self._explainer(model_file)
-        shap_values = explainer.shap_values(X_for_shap)
+        shap_values = explainer.shap_values(X_for_shap, check_additivity=False)
         attribution_values = self._extract_class_values(shap_values, predicted_index)
 
         top_indices = np.argsort(np.abs(attribution_values))[::-1][:10]

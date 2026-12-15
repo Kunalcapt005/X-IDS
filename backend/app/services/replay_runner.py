@@ -82,6 +82,7 @@ class ReplayRunner:
                     flow_id=0,
                     predicted_label=result["predicted_label"],
                     confidence=float(result["confidence"]),
+                    created_at=datetime.now(timezone.utc),
                     probability_distribution=result["probability_distribution"],
                     severity=result["severity"],
                     shap_explanation=json.dumps({
@@ -158,19 +159,30 @@ class ReplayRunner:
                 "predicted_label": result["predicted_label"],
                 "confidence": result["confidence"],
                 "severity": result["severity"],
+                "created_at": alert.created_at.isoformat() if alert.created_at else None,
                 "probability_distribution": result["probability_distribution"],
                 "explanation": result["explanation"],
                 "top_features": result["top_features"],
             })
 
     def _resolve_dataset(self, dataset_source: str) -> Path:
-        filename = Path(dataset_source).name
-        if filename != "UNSW_NB15_testing-set.csv":
-            raise ValueError("Only UNSW_NB15_testing-set.csv is enabled for replay in v1")
-
         configured_artifacts = Path(settings.ml_artifact_dir).resolve()
-        ml_root = configured_artifacts.parent
-        return ml_root / "data" / "raw" / filename
+        data_root = configured_artifacts.parent / "data"
+
+        if dataset_source == "UNSW_NB15_testing-set.csv":
+            dataset_path = data_root / "raw" / dataset_source
+        else:
+            parts = Path(dataset_source).parts
+            if len(parts) != 2 or parts[0] != "uploads" or not parts[1].endswith(".csv"):
+                raise ValueError("Dataset source is invalid. Upload a CSV through the dashboard first.")
+            upload_root = (data_root / "uploads").resolve()
+            dataset_path = (upload_root / parts[1]).resolve()
+            if dataset_path.parent != upload_root:
+                raise ValueError("Dataset path is invalid")
+
+        if not dataset_path.is_file():
+            raise FileNotFoundError(f"Replay dataset was not found: {dataset_path.name}")
+        return dataset_path
 
     @classmethod
     def _metrics(cls, y_true: list[str], y_pred: list[str]) -> dict[str, Any]:

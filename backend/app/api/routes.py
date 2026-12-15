@@ -1,11 +1,17 @@
 from __future__ import annotations
+from datetime import datetime, timezone
 
 import asyncio
+import csv
 import json
+import uuid
+from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from sqlalchemy import func
 from sqlalchemy.orm import Session
+
+from ..core.config import settings
 
 from ..db.session import database_ping, get_db
 from ..models.core import Alert, Flow, ModelVersion, ReplaySession, SessionMetric
@@ -28,6 +34,41 @@ registry = ModelRegistry()
 inference = InferenceService(registry)
 replay_runner = ReplayRunner(registry, inference)
 _replay_tasks: dict[int, asyncio.Task] = {}
+
+
+@router.post("/datasets/upload")
+async def upload_dataset(file: UploadFile = File(...)):
+    """Store a validated CSV for a later replay session."""
+    if not file.filename or Path(file.filename).suffix.lower() != ".csv":
+        raise HTTPException(status_code=400, detail="Please upload a .csv file")
+
+    max_bytes = 100 * 1024 * 1024
+    content = await file.read(max_bytes + 1)
+    if len(content) > max_bytes:
+        raise HTTPException(status_code=413, detail="CSV exceeds the 100 MB upload limit")
+    if not content:
+        raise HTTPException(status_code=400, detail="The uploaded CSV is empty")
+
+    try:
+        header = next(csv.reader(content.decode("utf-8-sig").splitlines()))
+    except (UnicodeDecodeError, csv.Error, StopIteration) as exc:
+        raise HTTPException(status_code=400, detail="Could not read the CSV header. Save the file as UTF-8 CSV and try again.") from exc
+
+    if len(header) != len(set(header)):
+        raise HTTPException(status_code=400, detail="The CSV contains duplicate column names")
+    required = set(registry.feature_columns()) | {"attack_cat"}
+    missing = sorted(required - set(header))
+    if missing:
+        preview = ", ".join(missing[:12])
+        suffix = " …" if len(missing) > 12 else ""
+        raise HTTPException(status_code=422, detail=f"CSV is missing {len(missing)} required columns: {preview}{suffix}")
+
+    upload_dir = Path(settings.ml_artifact_dir).resolve().parent / "data" / "uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    stored_name = f"{uuid.uuid4().hex}.csv"
+    destination = upload_dir / stored_name
+    destination.write_bytes(content)
+    return {"dataset_source": f"uploads/{stored_name}", "filename": Path(file.filename).name}
 
 
 @router.get("/health")
@@ -159,6 +200,67 @@ def get_session(session_id: int, db: Session = Depends(get_db)):
         alert_count=alert_count,
         model_file=model_file,
     )
+
+
+@router.get("/sessions/{session_id}/overview")
+def session_overview(session_id: int, db: Session = Depends(get_db)):
+    """Return session-wide counts and one-second detection activity buckets."""
+    session = db.get(ReplaySession, session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    flow_count = (
+        db.query(func.count(Flow.id))
+        .filter(Flow.replay_session_id == session_id)
+        .scalar()
+        or 0
+    )
+    rows = (
+        db.query(Alert)
+        .join(Flow, Alert.flow_id == Flow.id)
+        .filter(Flow.replay_session_id == session_id)
+        .order_by(Alert.created_at.asc(), Alert.id.asc())
+        .all()
+    )
+
+    distribution: dict[str, int] = {}
+    buckets: dict[str, int] = {}
+    attack_count = 0
+    normal_count = 0
+    high_critical_count = 0
+
+    for alert in rows:
+        label = str(alert.predicted_label)
+        if label.lower() == "normal":
+            normal_count += 1
+        else:
+            attack_count += 1
+            distribution[label] = distribution.get(label, 0) + 1
+
+        if str(alert.severity).lower() in {"high", "critical"}:
+            high_critical_count += 1
+
+        created_at = alert.created_at
+        if created_at is not None:
+            # Store timestamps in UTC and aggregate at one-second resolution.
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=datetime.timezone.utc)
+            key = created_at.astimezone(timezone.utc).strftime("%H:%M:%S")
+            buckets[key] = buckets.get(key, 0) + 1
+
+    return {
+        "session_id": session_id,
+        "flow_count": flow_count,
+        "alert_count": len(rows),
+        "attack_count": attack_count,
+        "normal_count": normal_count,
+        "high_critical_count": high_critical_count,
+        "distribution": [
+            {"name": name, "count": count}
+            for name, count in sorted(distribution.items(), key=lambda item: item[1], reverse=True)
+        ],
+        "timeline": [{"time": key, "count": value} for key, value in buckets.items()],
+    }
 
 
 @router.get("/sessions/{session_id}/alerts")
